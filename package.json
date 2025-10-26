@@ -1,0 +1,33 @@
+{
+  "name": "@liqd-js/router",
+  "description": "HTTPS Server Router",
+  "version": "0.0.4",
+  "author": "radixxko",
+  "license": "MIT",
+  "main": "dist/router.js",
+  "types": "dist/router.d.ts",
+  "files": [
+    "dist/**/*"
+  ],
+  "scripts": {
+    "test": "mocha --require ts-node/register test/**/*.ts",
+    "coverage": "nyc npm run test",
+    "build": "npm i && rm -rf ./dist/* && tsc --project tsconfig.build.json",
+    "version": "npm i && rm -rf ./dist/* && tsc --project tsconfig.build.json && npm publish --access public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git://github.com/liqd-js/router.git"
+  },
+  "keywords": [
+    "router",
+    "liqd-js",
+    "liqd"
+  ],
+  "dependencies": {
+  },
+  "devDependencies": {
+    "@types/node": "^24.9.1",
+    "typescript": "^5.9.3"
+  }
+}
