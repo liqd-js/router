@@ -1,5 +1,17 @@
 
+const DEFAULT_DELIMITER = "/";
+const NOOP_VALUE = (value: string) => value;
+const ID_START = /^[$_\p{ID_Start}]$/u;
+const ID_CONTINUE = /^[$\u200c\u200d\p{ID_Continue}]$/u;
+
+/**
+ * Encode a string into another string.
+ */
 export type Encode = (value: string) => string;
+
+/**
+ * Decode a string into another string.
+ */
 export type Decode = (value: string) => string;
 
 export interface ParseOptions {
@@ -19,7 +31,7 @@ export interface PathToRegexpOptions {
    */
   trailing?: boolean;
   /**
-   * Match will be case sensitive. (default: `true`)
+   * Match will be case sensitive. (default: `false`)
    */
   sensitive?: boolean;
   /**
@@ -35,23 +47,16 @@ export interface MatchOptions extends PathToRegexpOptions {
   decode?: Decode | false;
 }
 
-export type ParamData = Partial<Record<string, string | string[]>>;
-
-export interface MatchResult<P extends ParamData> {
-  path: string;
-  params: P;
+export interface CompileOptions {
+  /**
+   * Function for encoding input strings for output into the path, or `false` to disable entirely. (default: `encodeURIComponent`)
+   */
+  encode?: Encode | false;
+  /**
+   * The default delimiter for segments. (default: `'/'`)
+   */
+  delimiter?: string;
 }
-
-export type Match<P extends ParamData> = false | MatchResult<P>;
-
-export type MatchFunction<P extends ParamData> = (path: string) => Match<P>;
-
-// --- Internal Implementation ---
-
-const DEFAULT_DELIMITER = "/";
-const NOOP_VALUE = (value: string) => value;
-const ID_START = /^[$_\p{ID_Start}]$/u;
-const ID_CONTINUE = /^[$\u200c\u200d\p{ID_Continue}]$/u;
 
 type TokenType =
   | "{"
@@ -61,6 +66,7 @@ type TokenType =
   | "char"
   | "escape"
   | "end"
+  // Reserved for use or ambiguous due to past use.
   | "("
   | ")"
   | "["
@@ -69,16 +75,21 @@ type TokenType =
   | "?"
   | "!";
 
+/**
+ * Tokenizer results.
+ */
 interface LexToken {
   type: TokenType;
   index: number;
   value: string;
-  regexp?: string;
+  pattern?: string;
 }
 
 const SIMPLE_TOKENS: Record<string, TokenType> = {
+  // Groups.
   "{": "{",
   "}": "}",
+  // Reserved.
   "(": "(",
   ")": ")",
   "[": "[",
@@ -88,45 +99,82 @@ const SIMPLE_TOKENS: Record<string, TokenType> = {
   "!": "!",
 };
 
+/**
+ * Escape text for stringify to path.
+ */
+function escapeText(str: string) {
+  return str.replace(/[{}()\[\]+?!:*\\]/g, "\\$&");
+}
+
+/**
+ * Escape a regular expression string.
+ */
 function escape(str: string) {
   return str.replace(/[.+*?^${}()[\]|/\\]/g, "\\$&");
 }
 
-interface Text {
+/**
+ * Plain text.
+ */
+export interface Text {
   type: "text";
   value: string;
 }
 
-interface Parameter {
+/**
+ * A parameter designed to match arbitrary text within a segment.
+ */
+export interface Parameter {
   type: "param";
   name: string;
-  regexp?: string;
+  pattern?: string;
 }
 
-interface Wildcard {
+/**
+ * A wildcard parameter designed to match multiple segments.
+ */
+export interface Wildcard {
   type: "wildcard";
   name: string;
 }
 
-interface Group {
+/**
+ * A set of possible tokens to expand when matching.
+ */
+export interface Group {
   type: "group";
   tokens: Token[];
 }
 
-type Key = Parameter | Wildcard;
-type Keys = Array<Key>;
-type Token = Text | Parameter | Wildcard | Group;
+/**
+ * A token that corresponds with a regexp capture.
+ */
+export type Key = Parameter | Wildcard;
 
-class TokenData {
+/**
+ * A sequence of `path-to-regexp` keys that match capturing groups.
+ */
+export type Keys = Array<Key>;
+
+/**
+ * A sequence of path match characters.
+ */
+export type Token = Text | Parameter | Wildcard | Group;
+
+/**
+ * Tokenized path instance.
+ */
+export class TokenData {
   constructor(
     public readonly tokens: Token[],
     public readonly originalPath?: string,
   ) {}
 }
 
-type InternalPath = string | TokenData;
-
-class PathError extends TypeError {
+/**
+ * ParseError is thrown when there is an error processing the path.
+ */
+export class PathError extends TypeError {
   constructor(
     message: string,
     public readonly originalPath: string | undefined,
@@ -138,7 +186,10 @@ class PathError extends TypeError {
   }
 }
 
-function parse(str: string, options: ParseOptions = {}): TokenData {
+/**
+ * Parse a string for the raw tokens.
+ */
+export function parse(str: string, options: ParseOptions = {}): TokenData {
   const { encodePath = NOOP_VALUE } = options;
   const chars = [...str];
   const tokens: Array<LexToken> = [];
@@ -162,6 +213,7 @@ function parse(str: string, options: ParseOptions = {}): TokenData {
           break;
         }
 
+        // Increment over escape characters.
         if (chars[index] === "\\") index++;
 
         value += chars[index];
@@ -188,53 +240,49 @@ function parse(str: string, options: ParseOptions = {}): TokenData {
     } else if (value === "\\") {
       tokens.push({ type: "escape", index: index++, value: chars[index++] });
     } else if (value === ":") {
-      const paramIndex = index++;
+      const tokenStart = index;
+      index++;
       const paramName = name();
-      let regexp: string | undefined;
+      let pattern: string | undefined;
 
-      if (chars[index] === "(") {
-        let open = 1;
-        const regexpIndex = index;
+      if (index < chars.length && chars[index] === '(') {
+        const patternStart = index;
+        let count = 1;
         index++;
-        let regexpStr = "";
+        let patternValue = '';
 
         while (index < chars.length) {
           const char = chars[index];
+          index++;
 
-          if (char === "\\") {
-            regexpStr += char;
-            index++;
-            if (index < chars.length) {
-              regexpStr += chars[index];
+          if (char === '\\') {
+            if (index >= chars.length) {
+              throw new PathError(`Unterminated escape sequence in pattern at index ${index - 1}`, str);
             }
-            index++;
+            patternValue += char + chars[index++];
             continue;
           }
 
-          if (char === ")") {
-            open--;
-            if (open === 0) {
-              index++;
-              break;
-            }
-          } else if (char === "(") {
-            open++;
+          if (char === '(') {
+            count++;
+          } else if (char === ')') {
+            count--;
           }
 
-          regexpStr += char;
-          index++;
+          if (count === 0) {
+            break;
+          }
+
+          patternValue += char;
         }
 
-        if (open) {
-          throw new PathError(
-            `Unclosed regexp parenthesis at index ${regexpIndex}`,
-            str,
-          );
+        if (count) {
+          throw new PathError(`Unmatched "(" at index ${patternStart}`, str);
         }
-        regexp = regexpStr;
+        pattern = patternValue;
       }
 
-      tokens.push({ type: "param", index: paramIndex, value: paramName, regexp });
+      tokens.push({ type: "param", index: tokenStart, value: paramName, pattern });
     } else if (value === "*") {
       tokens.push({ type: "wildcard", index: index++, value: name() });
     } else {
@@ -260,22 +308,35 @@ function parse(str: string, options: ParseOptions = {}): TokenData {
           cur = tokens[++pos];
         }
 
-        output.push({ type: "text", value: encodePath(path) });
+        output.push({
+          type: "text",
+          value: encodePath(path),
+        });
         continue;
       }
 
       if (token.type === "param") {
-        output.push({ type: "param", name: token.value, regexp: token.regexp });
+        output.push({
+          type: "param",
+          name: token.value,
+          pattern: token.pattern
+        });
         continue;
       }
 
       if (token.type === "wildcard") {
-        output.push({ type: "wildcard", name: token.value });
+        output.push({
+          type: "wildcard",
+          name: token.value
+        });
         continue;
       }
 
       if (token.type === "{") {
-        output.push({ type: "group", tokens: consumeUntil("}") });
+        output.push({
+          type: "group",
+          tokens: consumeUntil("}"),
+        });
         continue;
       }
 
@@ -291,8 +352,172 @@ function parse(str: string, options: ParseOptions = {}): TokenData {
   return new TokenData(consumeUntil("end"), str);
 }
 
-function pathToRegexp(
-  path: InternalPath | InternalPath[],
+/**
+ * Compile a string to a template function for the path.
+ */
+export function pathCompiler<P extends ParamData = ParamData>(
+  path: Path,
+  options: CompileOptions & ParseOptions = {},
+) {
+  const { encode = encodeURIComponent, delimiter = DEFAULT_DELIMITER } =
+    options;
+  const data = typeof path === "object" ? path : parse(path, options);
+  const fn = tokensToFunction(data.tokens, delimiter, encode);
+
+  return function path(params: P = {} as P) {
+    const [path, ...missing] = fn(params);
+    if (missing.length) {
+      throw new TypeError(`Missing parameters: ${missing.join(", ")}`);
+    }
+    return path;
+  };
+}
+
+export type ParamData = Partial<Record<string, string | string[]>>;
+export type PathFunction<P extends ParamData> = (data?: P) => string;
+
+function tokensToFunction(
+  tokens: Token[],
+  delimiter: string,
+  encode: Encode | false,
+) {
+  const encoders = tokens.map((token) =>
+    tokenToFunction(token, delimiter, encode),
+  );
+
+  return (data: ParamData) => {
+    const result: string[] = [""];
+
+    for (const encoder of encoders) {
+      const [value, ...extras] = encoder(data);
+      result[0] += value;
+      result.push(...extras);
+    }
+
+    return result;
+  };
+}
+
+/**
+ * Convert a single token into a path building function.
+ */
+function tokenToFunction(
+  token: Token,
+  delimiter: string,
+  encode: Encode | false,
+): (data: ParamData) => string[] {
+  if (token.type === "text") return () => [token.value];
+
+  if (token.type === "group") {
+    const fn = tokensToFunction(token.tokens, delimiter, encode);
+
+    return (data) => {
+      const [value, ...missing] = fn(data);
+      if (!missing.length) return [value];
+      return [""];
+    };
+  }
+
+  const encodeValue = encode || NOOP_VALUE;
+
+  if (token.type === "wildcard" && encode !== false) {
+    return (data) => {
+      const value = data[token.name];
+      if (value == null) return ["", token.name];
+
+      if (!Array.isArray(value) || value.length === 0) {
+        throw new TypeError(`Expected "${token.name}" to be a non-empty array`);
+      }
+
+      return [
+        value
+          .map((value, index) => {
+            if (typeof value !== "string") {
+              throw new TypeError(
+                `Expected "${token.name}/${index}" to be a string`,
+              );
+            }
+
+            return encodeValue(value);
+          })
+          .join(delimiter),
+      ];
+    };
+  }
+
+  return (data) => {
+    const value = data[token.name];
+    if (value == null) return ["", token.name];
+
+    if (typeof value !== "string") {
+      throw new TypeError(`Expected "${token.name}" to be a string`);
+    }
+
+    return [encodeValue(value)];
+  };
+}
+
+/**
+ * A match result contains data about the path match.
+ */
+export interface MatchResult<P extends ParamData> {
+  path: string;
+  params: P;
+}
+
+/**
+ * A match is either `false` (no match) or a match result.
+ */
+export type Match<P extends ParamData> = false | MatchResult<P>;
+
+/**
+ * The match function takes a string and returns whether it matched the path.
+ */
+export type MatchFunction<P extends ParamData> = (path: string) => Match<P>;
+
+/**
+ * Supported path types.
+ */
+export type Path = string | TokenData;
+
+/**
+ * Transform a path into a match function.
+ */
+export function pathMatcher<P extends ParamData>(
+  path: Path | Path[],
+  options: MatchOptions & ParseOptions = {},
+): MatchFunction<P> {
+  const { decode = decodeURIComponent, delimiter = DEFAULT_DELIMITER } =
+    options;
+  const { regexp, keys } = pathToRE(path, options);
+
+  const decoders = keys.map((key) => {
+    if (decode === false) return NOOP_VALUE;
+    if (key.type === "param") return decode;
+    return (value: string) => value.split(delimiter).map(decode as Decode);
+  });
+
+  return function match(input: string): Match<P> {
+    const m = regexp.exec(input);
+    if (!m) return false;
+
+    const path = m[0];
+    const params = Object.create(null);
+
+    for (let i = 1; i < m.length; i++) {
+      if (m[i] === undefined) continue;
+
+      const key = keys[i - 1];
+      const decoder = decoders[i - 1];
+      params[key.name] = decoder(m[i]);
+    }
+
+    return { path, params: params as P };
+  };
+}
+
+export function pathToRE(
+  path: Path | Path[],
   options: PathToRegexpOptions & ParseOptions = {},
 ) {
   const {
@@ -320,7 +545,10 @@ function pathToRegexp(
   return { regexp, keys };
 }
 
-function pathsToArray(paths: InternalPath | InternalPath[], init: InternalPath[]): InternalPath[] {
+/**
+ * Convert a path or array of paths into a flat array.
+ */
+function pathsToArray(paths: Path | Path[], init: Path[]): Path[] {
   if (Array.isArray(paths)) {
     for (const p of paths) pathsToArray(p, init);
   } else {
@@ -329,8 +557,14 @@ function pathsToArray(paths: InternalPath | InternalPath[], init: InternalPath[]
   return init;
 }
 
+/**
+ * Flattened token set.
+ */
 type FlatToken = Text | Parameter | Wildcard;
 
+/**
+ * Generate a flat list of sequence tokens from the given tokens.
+ */
 function* flatten(
   tokens: Token[],
   index: number,
@@ -353,6 +587,9 @@ function* flatten(
   yield* flatten(tokens, index + 1, init);
 }
 
+/**
+ * Transform a flat sequence of tokens into a regular expression.
+ */
 function toRegExpSource(
   tokens: FlatToken[],
   delimiter: string,
@@ -380,8 +617,8 @@ function toRegExpSource(
       }
 
       if (token.type === "param") {
-        const pattern = token.regexp || `${negate(delimiter, isSafeSegmentParam ? "" : backtrack)}+`;
-        result += `(${pattern})`;
+        const capture = token.pattern ? `(${token.pattern})` : `(${negate(delimiter, isSafeSegmentParam ? "" : backtrack)}+)`;
+        result += capture;
       } else {
         result += `([\\s\\S]+)`;
       }
@@ -396,6 +633,9 @@ function toRegExpSource(
   return result;
 }
 
+/**
+ * Block backtracking on previous text and ignore delimiter string.
+ */
 function negate(delimiter: string, backtrack: string): string {
   if (backtrack.length < 2) {
     if (delimiter.length < 2) return `[^${escape(delimiter + backtrack)}]`;
@@ -405,37 +645,4 @@ function negate(delimiter: string, backtrack: string): string {
     return `(?:(?!${escape(backtrack)})[^${escape(delimiter)}])`;
   }
   return `(?:(?!${escape(backtrack)}|${escape(delimiter)})[\\s\\S])`;
-}
-
-export default function matchRoute<P extends ParamData>(
-  path: string | string[],
-  options: MatchOptions & ParseOptions = {},
-): MatchFunction<P> {
-  const { decode = decodeURIComponent, delimiter = DEFAULT_DELIMITER } =
-    options;
-  const { regexp, keys } = pathToRegexp(path, options);
-
-  const decoders = keys.map((key) => {
-    if (decode === false) return NOOP_VALUE;
-    if (key.type === "param") return decode;
-    return (value: string) => value.split(delimiter).map(decode);
-  });
-
-  return function match(input: string) {
-    const m = regexp.exec(input);
-    if (!m) return false;
-
-    const path = m[0];
-    const params = Object.create(null) as P;
-
-    for (let i = 1; i < m.length; i++) {
-      if (m[i] === undefined) continue;
-
-      const key = keys[i - 1];
-      const decoder = decoders[i - 1];
-      (params as any)[key.name] = decoder(m[i]);
-    }
-
-    return { path, params };
-  };
 }

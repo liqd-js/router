@@ -1,7 +1,7 @@
 import { IncomingMessage, ServerResponse } from 'http';
-import matchRoute from './match';
+import { pathCompiler, pathMatcher, pathToRE } from './match';
 
-export { matchRoute };
+export { pathCompiler, pathMatcher, pathToRE };
 
 export default class Router<Request extends IncomingMessage = IncomingMessage, Response extends ServerResponse<IncomingMessage> = ServerResponse<IncomingMessage>>
 {
